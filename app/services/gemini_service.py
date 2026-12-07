@@ -6,6 +6,7 @@ from google import genai
 from google.genai import types
 
 logger = logging.getLogger(__name__)
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
 
 
 def get_gemini_client(api_key: str) -> genai.Client:
@@ -81,7 +82,7 @@ def generate_clip_metadata(transcript_text, api_key):
 
     client = get_gemini_client(api_key)
     last_err = None
-    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+    for model_name in GEMINI_MODELS:
         try:
             response = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
             text_response = (response.text or "").strip()
@@ -157,7 +158,7 @@ def process_audio_with_gemini(audio_path, api_key):
         )
         
         last_err = None
-        for model_name in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+        for model_name in GEMINI_MODELS:
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -295,7 +296,7 @@ def find_highlights_with_gemini_transcript(transcript_segments, api_key, duratio
 
     client = get_gemini_client(api_key)
     last_err = None
-    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+    for model_name in GEMINI_MODELS:
         try:
             response = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
             text_response = (response.text or "").strip()
