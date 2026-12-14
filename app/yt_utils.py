@@ -1,5 +1,5 @@
-import os
 import http.cookiejar
+import os
 import re
 import shutil
 import tempfile
@@ -7,30 +7,64 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_COOKIES_PATH = "/data/cookies.txt"
+MAX_COOKIES_BYTES = 262_144
 _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_ALLOWED_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
 
-def normalize_youtube_url(url):
+
+def extract_youtube_video_id(url: str) -> str | None:
     u = str(url or "").strip()
-    u = re.sub(r"[`\s\"']*(https?://[^`\s\"']+)[`\s\"']*", r"\1", u)
-    u = u.strip("` \t\r\n\"'")
     if not u:
-        return ""
-    m = re.search(r"(?:v=|/)([0-9A-Za-z_-]{11})(?:\?|&|/|$)", u)
-    if m:
-        video_id = m.group(1)
-        return f"https://youtu.be/{video_id}"
-    return u
+        return None
 
-def extract_youtube_video_id(url):
-    u = str(url or "").strip()
-    u = re.sub(r"[`\s\"']*(https?://[^`\s\"']+)[`\s\"']*", r"\1", u)
-    u = u.strip("` \t\r\n\"'")
-    m = re.search(r"(?:v=|/)([0-9A-Za-z_-]{11})(?:\?|&|/|$)", u)
-    if m:
-        return m.group(1)
-    if _YOUTUBE_ID_RE.match(u):
+    # Allow bare 11-char video ID only if it does not start with '-' (prevents yt-dlp flag injection)
+    if _YOUTUBE_ID_RE.match(u) and not u.startswith("-"):
         return u
+
+    try:
+        parsed = urlparse(u)
+    except Exception:
+        return None
+
+    if parsed.scheme not in ("http", "https"):
+        return None
+
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_YOUTUBE_HOSTS:
+        return None
+
+    video_id = None
+    if host in ("youtu.be", "www.youtu.be"):
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts:
+            video_id = parts[0]
+    else:
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            video_id = qs["v"][0]
+        else:
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live", "v"):
+                video_id = parts[1]
+
+    if video_id and _YOUTUBE_ID_RE.match(video_id):
+        return video_id
     return None
+
+
+def normalize_youtube_url(url: str) -> str:
+    video_id = extract_youtube_video_id(url)
+    if not video_id:
+        return ""
+    return f"https://youtu.be/{video_id}"
+
 
 def get_cookies_target_path() -> str:
     """Tentukan lokasi file cookies yang tepat untuk ditulis."""
@@ -38,7 +72,6 @@ def get_cookies_target_path() -> str:
     if env_path:
         return env_path
 
-    # Jika berjalan di dalam Docker dengan volume /data
     if os.path.isdir("/data") and os.access("/data", os.W_OK):
         return DEFAULT_COOKIES_PATH
 
@@ -51,6 +84,7 @@ def get_cookies_target_path() -> str:
         pass
 
     return str(base_dir / "cookies.txt")
+
 
 def get_cookies_path():
     env_path = os.environ.get("YTCLIPPER_COOKIES_PATH")
@@ -72,6 +106,7 @@ def get_cookies_path():
         return "cookies.txt"
     return None
 
+
 def get_cookies_status() -> dict:
     path = get_cookies_path()
     if not path or not os.path.isfile(path):
@@ -90,31 +125,37 @@ def get_cookies_status() -> dict:
             has_yt = any("youtube.com" in l or ".google.com" in l for l in lines)
         return {
             "installed": True,
-            "path": path,
+            "path": "configured",
             "size_bytes": size,
             "line_count": len(lines),
             "has_youtube_cookies": has_yt,
             "error": None,
         }
-    except Exception as e:
+    except Exception:
         return {
             "installed": True,
-            "path": path,
+            "path": "configured",
             "size_bytes": 0,
             "line_count": 0,
             "has_youtube_cookies": False,
-            "error": str(e),
+            "error": "Tidak dapat membaca file cookies.",
         }
+
 
 def save_cookies(content: str) -> str:
     content = str(content or "").strip()
     if not content:
         raise ValueError("Konten cookies kosong.")
+    encoded = (content + "\n").encode("utf-8")
+    if len(encoded) > MAX_COOKIES_BYTES:
+        raise ValueError("Ukuran file cookies terlalu besar (maksimal 256 KB).")
     target = get_cookies_target_path()
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "w", encoding="utf-8") as f:
-        f.write(content + "\n")
-    return target
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(encoded)
+    return "configured"
+
 
 def delete_cookies() -> bool:
     path = get_cookies_path()
@@ -126,18 +167,33 @@ def delete_cookies() -> bool:
             return False
     return False
 
+
 def get_yt_dlp_cookies_args():
+    legacy_tmp = os.path.join(tempfile.gettempdir(), "ytclipper_cookies.txt")
+    if os.path.exists(legacy_tmp):
+        try:
+            os.remove(legacy_tmp)
+        except Exception:
+            pass
+
     path = get_cookies_path()
     if path:
         try:
-            tmp = os.path.join(tempfile.gettempdir(), "ytclipper_cookies.txt")
-            shutil.copyfile(path, tmp)
+            private_dir = os.path.join(tempfile.gettempdir(), f"ytclipper_cookies_{os.getuid()}")
+            os.makedirs(private_dir, mode=0o700, exist_ok=True)
+            os.chmod(private_dir, 0o700)
+            tmp = os.path.join(private_dir, "cookies.txt")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as dst, open(path, "rb") as src:
+                shutil.copyfileobj(src, dst)
             return ["--cookies", tmp]
         except Exception:
             return ["--cookies", path]
     browser = str(os.environ.get("YTCLIPPER_COOKIES_FROM_BROWSER") or "").strip()
-    if browser: return ["--cookies-from-browser", browser]
+    if browser:
+        return ["--cookies-from-browser", browser]
     return []
+
 
 def get_yt_dlp_proxy_args():
     proxy = (
@@ -149,9 +205,11 @@ def get_yt_dlp_proxy_args():
         return ["--proxy", str(proxy).strip()]
     return []
 
+
 def load_cookies_into_session(session):
     path = get_cookies_path()
-    if not path: return
+    if not path:
+        return
     try:
         cj = http.cookiejar.MozillaCookieJar(path)
         cj.load(ignore_discard=True, ignore_expires=True)

@@ -47,14 +47,24 @@ def _env_str(name, default=None):
     return s if s else default
 
 
+ALLOWED_WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3"}
+
+
+def validate_whisper_model(name: str | None) -> str:
+    candidate = str(name or _WHISPER_MODEL or "small").strip()
+    if candidate not in ALLOWED_WHISPER_MODELS:
+        raise ValueError("Model Whisper tidak valid.")
+    return candidate
+
+
 def set_whisper_model(name):
     global _WHISPER_MODEL
     if name is None:
         return
-    name = str(name).strip()
-    if not name:
+    candidate = str(name).strip()
+    if candidate not in ALLOWED_WHISPER_MODELS:
         return
-    _WHISPER_MODEL = name
+    _WHISPER_MODEL = candidate
 
 
 def get_whisper_model():
@@ -66,7 +76,7 @@ def get_faster_whisper_model(model_name=None):
 
     device = _env_str("YTCLIPPER_WHISPER_DEVICE", "cpu")
     compute_type = _env_str("YTCLIPPER_WHISPER_COMPUTE_TYPE", "int8")
-    name = model_name or _WHISPER_MODEL
+    name = validate_whisper_model(model_name or _WHISPER_MODEL)
     key = (name, device, compute_type)
     with _MODEL_LOCK:
         if _MODEL_CACHE[0] != key:
@@ -78,7 +88,7 @@ def get_faster_whisper_model(model_name=None):
 
 def _run_ffmpeg(cmd):
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
         return
     except subprocess.CalledProcessError as e:
         err = (e.stderr or "").strip() or (e.stdout or "").strip()

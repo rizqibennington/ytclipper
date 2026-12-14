@@ -1,21 +1,39 @@
 import os
-import subprocess
-import sys
+import re
 import uuid
+from pathlib import Path
 
 from app.clipper import estimate_total_size_bytes
-from app.config_store import default_output_dir, load_config, save_config
+from app.config_store import (
+    default_output_dir,
+    get_effective_gemini_api_key,
+    load_config,
+    save_config,
+)
 from app.core_constants import MAX_DURATION
-from app.jobs import append_job_log, create_job, get_job, start_job
-from app.subtitle_ai import get_whisper_model
-from app.yt_utils import normalize_youtube_url
+from app.jobs import append_job_log, create_job, start_job
+from app.subtitle_ai import ALLOWED_WHISPER_MODELS, get_whisper_model
+from app.yt_utils import extract_youtube_video_id, normalize_youtube_url
+
+_ALLOWED_FONTS = {
+    "Arial Black",
+    "Montserrat",
+    "Impact",
+    "Trebuchet MS",
+    "Verdana",
+    "Comic Sans MS",
+    "Segoe UI",
+    "Roboto",
+}
+_HEX_COLOR_RE = re.compile(r"^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$")
 
 
 def _get_url(data):
-    url = normalize_youtube_url((data or {}).get("url", ""))
-    if not url:
-        raise ValueError("YouTube URL wajib diisi.")
-    return url
+    raw_url = (data or {}).get("url", "")
+    video_id = extract_youtube_video_id(raw_url)
+    if not video_id:
+        raise ValueError("Link YouTube tidak valid.")
+    return normalize_youtube_url(raw_url)
 
 
 def _parse_segments(segments):
@@ -24,7 +42,8 @@ def _parse_segments(segments):
     total_sec = 0
     warnings = []
 
-    for raw in segments or []:
+    raw_list = list(segments or [])[:20]
+    for raw in raw_list:
         if not isinstance(raw, dict):
             continue
         try:
@@ -65,13 +84,29 @@ def _parse_segments(segments):
     return cleaned, enabled_segments, total_sec, warnings
 
 
+def _safe_job_output_dir(job_id: str) -> str:
+    root = Path(default_output_dir()).resolve()
+    target = (root / job_id).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("Folder output tidak valid.")
+    return str(target)
+
+
 def start_clip_job(data):
     data = data or {}
 
+    # Validate URL and segments BEFORE creating any directories or modifying state
     url = _get_url(data)
+    cleaned, enabled_segments, total_sec, warnings = _parse_segments(data.get("segments", []))
+
     crop_mode = str(data.get("crop_mode", "default")).strip() or "default"
+    if crop_mode not in ("default", "fit", "split_left", "split_right", "split_podcast", "podcast_speaker"):
+        crop_mode = "default"
+
     use_subtitle = bool(data.get("use_subtitle", False))
     whisper_model = str(data.get("whisper_model", get_whisper_model())).strip() or get_whisper_model()
+    if whisper_model not in ALLOWED_WHISPER_MODELS:
+        raise ValueError("Model Whisper tidak valid.")
 
     subtitle_language = data.get("subtitle_language")
     if subtitle_language is None or str(subtitle_language).strip() == "":
@@ -87,30 +122,25 @@ def start_clip_job(data):
     if subtitle_position not in ("bottom", "middle", "top"):
         subtitle_position = "middle"
 
-    subtitle_font_name = str(data.get("subtitle_font_name", "Arial Black")).strip() or "Arial Black"
+    raw_font = str(data.get("subtitle_font_name", "Arial Black")).strip() or "Arial Black"
+    subtitle_font_name = raw_font if raw_font in _ALLOWED_FONTS else "Arial Black"
     try:
         subtitle_font_size = int(data.get("subtitle_font_size", 22))
         subtitle_font_size = max(12, min(50, subtitle_font_size))
     except Exception:
         subtitle_font_size = 22
-    subtitle_font_color = str(data.get("subtitle_font_color", "#FFFFFF")).strip().upper() or "#FFFFFF"
 
-    output_dir = data.get("output_dir")
-    if output_dir is None or str(output_dir).strip() == "":
-        output_dir = default_output_dir()
-    else:
-        output_dir = str(output_dir).strip()
-
-    output_dir = normalize_output_dir(output_dir)
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except Exception as e:
-        raise ValueError(f"Folder output tidak bisa dibuat/diakses: {output_dir}\n\nDetail: {type(e).__name__}: {str(e)}")
-
-    cleaned, enabled_segments, total_sec, warnings = _parse_segments(data.get("segments", []))
-    est_bytes = estimate_total_size_bytes(total_sec)
+    raw_color = str(data.get("subtitle_font_color", "#FFFFFF")).strip().upper() or "#FFFFFF"
+    subtitle_font_color = raw_color if _HEX_COLOR_RE.match(raw_color) else "#FFFFFF"
 
     job_id = uuid.uuid4().hex
+    output_dir = _safe_job_output_dir(job_id)
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except Exception:
+        raise ValueError("Folder output server tidak dapat dibuat.")
+
+    est_bytes = estimate_total_size_bytes(total_sec)
     create_job(job_id, output_dir=output_dir)
 
     if warnings:
@@ -127,15 +157,12 @@ def start_clip_job(data):
     use_gemini_suggestions = bool(data.get("use_gemini_suggestions", False))
     gemini_api_key = None
     if use_gemini_suggestions:
-        gemini_api_key = data.get("gemini_api_key")
-        if not gemini_api_key:
-            cfg_tmp = load_config()
-            gemini_api_key = cfg_tmp.get("gemini_api_key")
+        gemini_api_key = get_effective_gemini_api_key(data.get("gemini_api_key"))
 
     payload = {
         "url": url,
         "segments": cleaned,
-        "crop_mode": crop_mode if crop_mode in ("default", "fit", "split_left", "split_right", "split_podcast", "podcast_speaker") else "default",
+        "crop_mode": crop_mode,
         "use_subtitle": use_subtitle,
         "review_subtitles": use_subtitle and bool(data.get("review_subtitles")),
         "whisper_model": whisper_model,
@@ -153,9 +180,7 @@ def start_clip_job(data):
     start_job(job_id, payload)
 
     cfg = load_config()
-    cfg["output_dir"] = output_dir
-    cfg["output_mode"] = "custom" if data.get("output_dir") else "default"
-    cfg["crop_mode"] = payload["crop_mode"]
+    cfg["crop_mode"] = crop_mode
     cfg["use_subtitle"] = use_subtitle
     cfg["whisper_model"] = whisper_model
     cfg["subtitle_language"] = subtitle_language
@@ -169,80 +194,24 @@ def start_clip_job(data):
     return {"ok": True, "job_id": job_id, "estimated_bytes": est_bytes}
 
 
-def _open_folder(path):
-    if not os.path.isdir(path):
-        raise ValueError("Folder output tidak ditemukan di komputer ini.")
-
-    if sys.platform.startswith("win"):
-        try:
-            os.startfile(path)
-            return "os.startfile"
-        except Exception:
-            pass
-        try:
-            subprocess.Popen(["explorer", path])
-            return "explorer"
-        except Exception as e:
-            raise ValueError("Gagal membuka folder di Windows: " + str(e))
-    if sys.platform == "darwin":
-        subprocess.Popen(["open", path])
-        return "open"
-    try:
-        subprocess.Popen(["xdg-open", path])
-        return "xdg-open"
-    except FileNotFoundError:
-        raise ValueError("Tidak dapat membuka folder secara otomatis dari dalam Docker/Server Linux. Silakan buka folder secara manual.")
-    except Exception as e:
-        raise ValueError("Gagal membuka folder: " + str(e))
-
-
 def normalize_output_dir(path: str) -> str:
-    p = str(path or "").strip()
-    p = os.path.expandvars(os.path.expanduser(p))
-    p = os.path.abspath(p)
-    return p
+    root = Path(default_output_dir()).resolve()
+    raw = str(path or "").strip()
+    if not raw:
+        return str(root)
+    candidate = Path(raw).resolve()
+    if candidate.is_relative_to(root):
+        return str(candidate)
+    return str(root)
 
 
 def inspect_output_dir(path: str) -> dict:
-    p = normalize_output_dir(path)
-    if not p:
-        return {"ok": False, "path": p, "error": "Output folder tidak tersedia."}
-    if not os.path.isdir(p):
-        return {"ok": False, "path": p, "error": f"Folder output tidak ditemukan: {p}"}
-    try:
-        os.listdir(p)
-    except PermissionError:
-        return {"ok": False, "path": p, "error": f"Tidak punya akses ke folder output: {p}"}
-    except Exception as e:
-        return {"ok": False, "path": p, "error": f"Folder output tidak bisa diakses: {p}\n\nDetail: {type(e).__name__}: {str(e)}"}
-    return {"ok": True, "path": p, "error": None}
+    root = Path(default_output_dir()).resolve()
+    p = Path(normalize_output_dir(path)).resolve()
+    if not p.is_relative_to(root) or not p.is_dir():
+        return {"ok": False, "path": None, "error": "Folder output tidak ditemukan."}
+    return {"ok": True, "path": None, "error": None}
 
 
 def open_output_folder(job_id):
-    job = get_job(job_id)
-    if not job:
-        raise ValueError("Job tidak ditemukan.")
-
-    output_dir = job.get("output_dir")
-    if not output_dir:
-        raise ValueError("Output folder tidak tersedia.")
-
-    output_dir = str(output_dir)
-    inspected = inspect_output_dir(output_dir)
-    output_dir = inspected.get("path") or output_dir
-    if not inspected.get("ok"):
-        msg = str(inspected.get("error") or "Folder output tidak bisa diakses.")
-        try:
-            append_job_log(job_id, f"\n❌ {msg}\n")
-        except Exception:
-            pass
-        raise ValueError(msg)
-
-    append_job_log(job_id, f"\n📁 Membuka folder output: {output_dir}\n")
-    try:
-        method = _open_folder(output_dir)
-        append_job_log(job_id, f"✅ Folder dibuka ({method}).\n")
-        return {"ok": True, "output_dir": output_dir, "method": method}
-    except Exception as e:
-        append_job_log(job_id, f"❌ Gagal membuka folder: {type(e).__name__}: {str(e)}\n")
-        raise
+    raise ValueError("Fitur buka folder lokal dinonaktifkan di mode server.")

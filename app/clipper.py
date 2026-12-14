@@ -1,3 +1,4 @@
+import re
 import os
 import subprocess
 import sys
@@ -49,6 +50,19 @@ def _fmt_time(s):
     return f"{m}:{sec:02d}"
 
 
+_ALLOWED_SUBTITLE_FONTS = {
+    "Arial Black",
+    "Montserrat",
+    "Impact",
+    "Trebuchet MS",
+    "Verdana",
+    "Comic Sans MS",
+    "Segoe UI",
+    "Roboto",
+}
+_HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+
+
 def _hex_to_ass_color(hex_color: str) -> str:
     """Konversi format hex RGB (#RRGGBB) ke format warna ASS FFmpeg (&H00BBGGRR)."""
     if not hex_color or not isinstance(hex_color, str):
@@ -56,15 +70,12 @@ def _hex_to_ass_color(hex_color: str) -> str:
     c = hex_color.strip().lstrip("#")
     if len(c) == 3:
         c = "".join(ch * 2 for ch in c)
-    if len(c) != 6:
+    if not _HEX6_RE.match(c):
         return "&H00FFFFFF"
-    try:
-        r = c[0:2]
-        g = c[2:4]
-        b = c[4:6]
-        return f"&H00{b}{g}{r}".upper()
-    except Exception:
-        return "&H00FFFFFF"
+    r = c[0:2]
+    g = c[2:4]
+    b = c[4:6]
+    return f"&H00{b}{g}{r}".upper()
 
 
 def _escape_filter_value(value):
@@ -203,9 +214,9 @@ def proses_satu_clip(
             tail = s[-int(limit * 0.4) :]
             return head + "\n... (truncated) ...\n" + tail
 
-        def _run(cmd, label):
+        def _run(cmd, label, timeout=600):
             try:
-                res = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                res = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
                 if res.stderr:
                     err = res.stderr.strip()
                     if err:
@@ -223,6 +234,9 @@ def proses_satu_clip(
                         skip_next = True
                     elif arg == "--cookies-from-browser":
                         safe_cmd.extend(["--cookies-from-browser", "<browser>"])
+                        skip_next = True
+                    elif arg == "--proxy":
+                        safe_cmd.extend(["--proxy", "<proxy>"])
                         skip_next = True
                     else:
                         safe_cmd.append(str(arg))
@@ -263,6 +277,7 @@ def proses_satu_clip(
                 ] + get_yt_dlp_cookies_args() + get_yt_dlp_proxy_args() + [
                     "-o",
                     out_tpl,
+                    "--",
                     video_url,
                 ]
                 try:
@@ -294,6 +309,7 @@ def proses_satu_clip(
             ] + get_yt_dlp_cookies_args() + get_yt_dlp_proxy_args() + [
                 "-o",
                 out_tpl,
+                "--",
                 video_url,
             ]
             try:
@@ -574,9 +590,10 @@ def proses_satu_clip(
                 else:
                     alignment = 10
                     margin_v = 0
-                font_name = str(subtitle_font_name or "Arial Black").strip() or "Arial Black"
+                raw_font = str(subtitle_font_name or "Arial Black").strip()
+                font_name = raw_font if raw_font in _ALLOWED_SUBTITLE_FONTS else "Arial Black"
                 try:
-                    font_size = int(subtitle_font_size or 22)
+                    font_size = max(12, min(50, int(subtitle_font_size or 22)))
                 except Exception:
                     font_size = 22
                 primary_color = _hex_to_ass_color(subtitle_font_color or "#FFFFFF")
@@ -609,6 +626,8 @@ def proses_satu_clip(
                 final_cmd[final_cmd.index("-af"):] = ["-c:a", "copy", output_file]
             else:
                 final_cmd[-1] = output_file
+            if final_cmd and final_cmd[0] == "ffmpeg" and "-protocol_whitelist" not in final_cmd:
+                final_cmd = [final_cmd[0], "-protocol_whitelist", "file,pipe", *final_cmd[1:]]
             stage = "subtitle_burn" if ok else "clip_render"
             if event_cb:
                 event_cb({"stage": stage, "clip_index": index})

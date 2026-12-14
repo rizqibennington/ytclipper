@@ -676,8 +676,8 @@
   </div>
 
   <script>
-    window.__YTCLIPPER_BASE__ = "{{ request.scope.get('root_path','') or '' }}";
-    window.__YTCLIPPER_DEFAULT_OUTDIR__ = "{{ default_output_dir }}";
+    window.__YTCLIPPER_BASE__ = {{ (request.scope.get('root_path','') or '') | tojson }};
+    window.__YTCLIPPER_DEFAULT_OUTDIR__ = "";
   </script>
   <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
   <script src="{{ url_for('static', path='seg_bulk_buttons_state.js') }}"></script>

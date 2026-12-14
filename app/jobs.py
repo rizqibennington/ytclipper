@@ -10,6 +10,8 @@ from app.clipper import SubtitleReviewAborted, format_hhmmss, proses_dengan_segm
 
 _JOBS_LOCK = threading.Condition()
 _JOBS = {}
+_JOB_SEMAPHORE = threading.Semaphore(int(os.environ.get('YTCLIP_MAX_CONCURRENT_JOBS', '2')))
+_JOB_TTL_SECONDS = 3600
 _LOG_LOCK = threading.Lock()
 _LOG_WRITER = threading.local()
 _LOG_USERS = 0
@@ -175,6 +177,11 @@ def create_job(job_id, output_dir):
 
 
 def run_job(job_id, payload):
+    with _JOB_SEMAPHORE:
+        _run_job_inner(job_id, payload)
+
+
+def _run_job_inner(job_id, payload):
     stage_text = {
         "dependency": "⚙️ Cek dependensi...",
         "duration": "📊 Ambil info video...",
@@ -286,7 +293,7 @@ def run_job(job_id, payload):
 
             error_detail = f"{type(e).__name__}: {str(e)}"
             print(f"\n[FATAL ERROR] {error_detail}")
-            print(traceback.format_exc())
+            sys.__stderr__.write(traceback.format_exc() + "\n")
             update_job(job_id, running=False, done=True, percent=0.0, stage="error", status="Error", eta="", error=error_detail)
 
 
@@ -297,6 +304,11 @@ def start_job(job_id, payload):
 
 
 def run_ai_job(job_id, payload):
+    with _JOB_SEMAPHORE:
+        _run_ai_job_inner(job_id, payload)
+
+
+def _run_ai_job_inner(job_id, payload):
     from app.services.ai_service import get_ai_segments
     
     update_job(job_id, running=True, percent=10.0, stage="init", status="🤖 Menyiapkan analisis AI...", eta="", error=None)
@@ -327,7 +339,7 @@ def run_ai_job(job_id, payload):
             import traceback
             error_detail = f"{type(e).__name__}: {str(e)}"
             print(f"\n[FATAL ERROR] {error_detail}")
-            print(traceback.format_exc())
+            sys.__stderr__.write(traceback.format_exc() + "\n")
             update_job(job_id, running=False, done=True, percent=0.0, stage="error", status="Error", eta="", error=error_detail)
 
 

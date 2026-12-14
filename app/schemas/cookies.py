@@ -1,5 +1,5 @@
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class CookieStatus(BaseModel):
@@ -17,7 +17,7 @@ class CookiesStatusResponse(BaseModel):
 
 
 class UploadCookiesRequest(BaseModel):
-    cookies: str
+    cookies: str = Field(min_length=1, max_length=262_144)
 
 
 class UploadCookiesResponse(BaseModel):

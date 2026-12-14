@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 
-from app.config_store import load_config
+from app.config_store import get_effective_gemini_api_key, load_config
 from app.core_constants import MAX_DURATION
 from app.ffmpeg_deps import cek_dependensi
 from app.yt_info import extract_video_id
@@ -98,10 +98,11 @@ def _download_audio_to_temp(url: str) -> tuple[str, tempfile.TemporaryDirectory]
                 cmd.extend([
                     "-o",
                     out_tpl,
+                    "--",
                     u,
                 ])
                 try:
-                    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
                     last_error = None
                     downloaded = True
                     break
@@ -155,11 +156,12 @@ def _fetch_youtube_subtitle(url: str, language: str) -> list[dict]:
             "--skip-download",
         ] + get_yt_dlp_cookies_args() + get_yt_dlp_proxy_args() + [
             "-o", out_tpl,
+            "--",
             normalize_youtube_url(url)
         ]
         
         try:
-            res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
         except Exception as e:
             print("Yt-dlp error:", e)
             
@@ -415,7 +417,9 @@ def get_ai_segments(data, on_progress=None):
     if not video_id:
         raise ValueError("Link YouTube tidak valid.")
 
-    language = str(data.get("language", "id") or "id")
+    language = str(data.get("language", "id") or "id").strip().lower()
+    if language not in ("auto", "id", "en"):
+        language = "id"
     whisper_model = data.get("whisper_model")
     limit = int(data.get("limit", 10) or 10)
     duration_seconds = data.get("duration_seconds")
@@ -428,7 +432,7 @@ def get_ai_segments(data, on_progress=None):
     except Exception as e:
         raise ValueError(f"Gagal menyiapkan dependency backup AI: {type(e).__name__}: {str(e)}")
 
-    api_key = data.get("gemini_api_key") or load_config().get("gemini_api_key")
+    api_key = get_effective_gemini_api_key(data.get("gemini_api_key"))
 
     audio_path = None
     tmpdir = None

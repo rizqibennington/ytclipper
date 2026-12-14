@@ -1,9 +1,11 @@
-import io
 import os
+import tempfile
 import zipfile
-from fastapi import APIRouter, HTTPException
+from pathlib import Path
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
+from app.config_store import default_output_dir
 from app.jobs import cancel_job, get_job, submit_subtitle_review
 from app.schemas import JobStatusResponse, StartJobRequest, StartJobResponse
 from app.schemas.jobs import SubtitleReviewRequest
@@ -12,6 +14,20 @@ from app.subtitle_ai import normalize_review_srt
 
 
 router = APIRouter()
+
+
+def _resolve_safe_output_file(output_dir: str, filename: str) -> Path:
+    root = Path(default_output_dir()).resolve()
+    base = Path(output_dir).resolve()
+    if not base.is_relative_to(root):
+        raise HTTPException(status_code=400, detail="Output directory tidak valid.")
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename:
+        raise HTTPException(status_code=400, detail="Nama file tidak valid.")
+    target = (base / safe_name).resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(status_code=400, detail="Path file tidak valid.")
+    return target
 
 
 @router.post("/start", response_model=StartJobResponse)
@@ -36,7 +52,6 @@ def status(job_id: str):
     review = job.get("subtitle_review")
     if done and output_dir:
         inspected = inspect_output_dir(str(output_dir))
-        output_dir = inspected.get("path")
         out_ok = bool(inspected.get("ok"))
         out_err = inspected.get("error")
 
@@ -49,7 +64,7 @@ def status(job_id: str):
         "stage": str(job.get("stage", "")),
         "eta": str(job.get("eta", "")),
         "error": job.get("error"),
-        "output_dir": output_dir,
+        "output_dir": None,
         "output_dir_ok": out_ok,
         "output_dir_error": out_err,
         "success_count": int(job.get("success_count", 0)),
@@ -98,54 +113,67 @@ def download_file(job_id: str, filename: str):
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job tidak ditemukan")
-    
+
     files = job.get("files", [])
     if filename not in files:
         raise HTTPException(status_code=404, detail="File tidak ditemukan atau tidak diizinkan")
-    
+
     output_dir = job.get("output_dir")
     if not output_dir:
         raise HTTPException(status_code=400, detail="Output directory tidak ada")
-        
-    file_path = os.path.join(output_dir, filename)
-    if not os.path.exists(file_path):
+
+    file_path = _resolve_safe_output_file(str(output_dir), filename)
+    if not file_path.is_file():
         raise HTTPException(status_code=404, detail="File fisik tidak ditemukan di server")
-        
-    return FileResponse(path=file_path, filename=filename, media_type="video/mp4")
+
+    return FileResponse(path=str(file_path), filename=file_path.name, media_type="video/mp4")
 
 
 @router.get("/download-zip/{job_id}")
-def download_zip(job_id: str):
+def download_zip(job_id: str, background_tasks: BackgroundTasks):
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job tidak ditemukan")
-    
+
     output_dir = job.get("output_dir")
-    if not output_dir or not os.path.exists(output_dir):
+    if not output_dir or not os.path.isdir(output_dir):
         raise HTTPException(status_code=404, detail="Output directory tidak ditemukan")
-    
+
     files = job.get("files", [])
     if not files:
         raise HTTPException(status_code=400, detail="Tidak ada file hasil untuk diunduh")
-    
-    mem_zip = io.BytesIO()
-    with zipfile.ZipFile(mem_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+
+    spooled = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")
+    with zipfile.ZipFile(spooled, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for f in files:
-            f_path = os.path.join(output_dir, f)
-            if os.path.exists(f_path):
-                zf.write(f_path, arcname=f)
-                
-                # Sertain file _ai.txt jika ada
-                base_stem = os.path.splitext(f)[0]
-                ai_txt = base_stem + "_ai.txt"
-                ai_path = os.path.join(output_dir, ai_txt)
-                if os.path.exists(ai_path):
-                    zf.write(ai_path, arcname=ai_txt)
-                    
-    mem_zip.seek(0)
-    zip_name = f"ytclips_{job_id[:8]}.zip"
+            try:
+                f_path = _resolve_safe_output_file(str(output_dir), f)
+            except HTTPException:
+                continue
+            if f_path.is_file():
+                zf.write(str(f_path), arcname=f_path.name)
+                ai_txt = f_path.stem + "_ai.txt"
+                try:
+                    ai_path = _resolve_safe_output_file(str(output_dir), ai_txt)
+                    if ai_path.is_file():
+                        zf.write(str(ai_path), arcname=ai_path.name)
+                except HTTPException:
+                    pass
+
+    spooled.seek(0)
+    background_tasks.add_task(spooled.close)
+
+    def _iterfile():
+        while True:
+            chunk = spooled.read(65536)
+            if not chunk:
+                break
+            yield chunk
+
+    safe_job_prefix = "".join(ch for ch in job_id[:8] if ch.isalnum()) or "clip"
+    zip_name = f"ytclips_{safe_job_prefix}.zip"
     return StreamingResponse(
-        mem_zip,
+        _iterfile(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{zip_name}"'}
+        headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
     )

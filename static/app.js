@@ -2222,7 +2222,7 @@ $('segEditEnd').addEventListener('change', (e) => {
 
 updateManualDur(false);
 
-$('openYT').addEventListener('click', () => window.open($('url').value.trim() || 'https://youtube.com', '_blank'));
+$('openYT').addEventListener('click', () => { const raw = $('url').value.trim(); const safe = /^https?:\/\//i.test(raw) ? raw : 'https://youtube.com'; window.open(safe, '_blank', 'noopener,noreferrer'); });
 $('loadHeatmap').addEventListener('click', async () => {
   setHeatmapLoading(true);
   try {
@@ -2930,7 +2930,6 @@ function initCookiesManager() {
   renderSegs();
   updateBusyState();
   
-  // Clean up old output files
-  fetch(apiUrl('/api/clean'), { method: 'POST' }).catch(() => {});
+  // Expired outputs are cleaned safely server-side
   initCookiesManager();
 })();

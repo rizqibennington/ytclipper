@@ -1,11 +1,13 @@
+from collections import defaultdict, deque
 import json
 import os
+import threading
 import time
 import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,33 +18,76 @@ from app.api.router import router as api_router
 from app.web.routes import router as pages_router
 from app.yt_utils import get_cookies_path
 
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_RATE_LIMITS: dict[str, tuple[int, int]] = {
+    "/api/gemini_suggestions": (8, 60),
+    "/api/ai_segments": (6, 60),
+    "/api/start": (6, 60),
+    "/api/cookies": (10, 60),
+}
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = os.environ.get(
+        "CORS_ORIGINS",
+        "https://ytclip.rizqibennington.com,http://localhost:5000,http://127.0.0.1:5000",
+    )
+    return [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+
 
 def create_app():
-    app = FastAPI(title="YTClipper", root_path=os.environ.get("YTCLIPPER_ROOT_PATH", ""))
+    debug = os.environ.get("DEBUG", "0") == "1"
+    app = FastAPI(
+        title="YTClipper",
+        root_path=os.environ.get("YTCLIPPER_ROOT_PATH", ""),
+        docs_url="/docs" if debug else None,
+        redoc_url="/redoc" if debug else None,
+        openapi_url="/openapi.json" if debug else None,
+    )
 
-    # Add CORS middleware for domain access
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=_get_allowed_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Admin-Token"],
     )
+
+    @app.middleware("http")
+    async def _security_and_rate_limit(request: Request, call_next):
+        path = request.url.path
+        if request.method in ("POST", "DELETE") and path in _RATE_LIMITS:
+            max_req, window_s = _RATE_LIMITS[path]
+            forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            client_ip = forwarded or (request.client.host if request.client else "unknown")
+            now = time.monotonic()
+            key = (client_ip, path)
+            with _RATE_LOCK:
+                bucket = _RATE_BUCKETS[key]
+                while bucket and now - bucket[0] > window_s:
+                    bucket.popleft()
+                if len(bucket) >= max_req:
+                    return JSONResponse(
+                        status_code=429,
+                        content={"ok": False, "error": "Terlalu banyak permintaan. Coba lagi sebentar."},
+                    )
+                bucket.append(now)
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
     base_dir = Path(__file__).resolve().parent.parent
     static_dir = base_dir / "static"
-    print(f"DEBUG: Base dir: {base_dir}")
-    print(f"DEBUG: Static dir: {static_dir} (exists: {static_dir.is_dir()})")
-    print(f"DEBUG: Root path: {app.root_path}")
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-    else:
-        print("WARNING: Static directory not found!")
 
-    # Check cookies on startup
     cookies_path = get_cookies_path()
     if cookies_path:
-        print(f"INFO: Cookies file found at {cookies_path}")
+        print("INFO: Cookies file configured.")
     else:
         print("WARNING: Cookies file NOT found! YouTube requests may fail.")
 
@@ -68,7 +113,6 @@ def create_app():
                 "id": err_id,
                 "method": getattr(request, "method", None),
                 "path": str(getattr(getattr(request, "url", None), "path", "")),
-                "query": str(getattr(getattr(request, "url", None), "query", "")),
                 "client": str(getattr(getattr(request, "client", None), "host", "")),
                 "err_type": type(exc).__name__,
                 "err": str(exc),
@@ -83,5 +127,3 @@ def create_app():
     app.include_router(pages_router)
     app.include_router(api_router)
     return app
-
-
