@@ -1,8 +1,9 @@
+import hmac
 import os
 import shutil
 import time
 from pathlib import Path
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Header
 
 from app.config_store import (
     default_output_dir,
@@ -14,6 +15,12 @@ from app.schemas import ConfigResponse, ConfigUpdateRequest, OkResponse
 
 
 router = APIRouter()
+
+
+def _is_valid_admin(x_admin_token: str | None) -> bool:
+    expected = str(os.environ.get("YTCLIP_ADMIN_TOKEN") or "").strip()
+    provided = str(x_admin_token or "").strip()
+    return bool(expected and provided and hmac.compare_digest(provided, expected))
 
 
 @router.get("/config", response_model=ConfigResponse)
@@ -33,10 +40,16 @@ def get_config():
 
 
 @router.post("/config", response_model=OkResponse)
-def set_config(data: ConfigUpdateRequest):
+def set_config(
+    data: ConfigUpdateRequest,
+    x_admin_token: str | None = Header(default=None),
+):
+    # Public visitors store preferences in browser localStorage; only admin may mutate global server config
+    if not _is_valid_admin(x_admin_token):
+        return {"ok": True}
+
     cfg = load_config()
     patch = data.model_dump(exclude_unset=True)
-    # Prevent overwriting server env key with empty string
     if "gemini_api_key" in patch and not patch.get("gemini_api_key"):
         patch.pop("gemini_api_key", None)
     patch.pop("output_dir", None)

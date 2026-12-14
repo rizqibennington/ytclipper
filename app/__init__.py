@@ -16,9 +16,13 @@ from starlette.middleware.cors import CORSMiddleware
 
 from app.api.router import router as api_router
 from app.web.routes import router as pages_router
+from app.api.routes.config import do_clean
 from app.yt_utils import get_cookies_path
 
 _RATE_LOCK = threading.Lock()
+_CLEANUP_STARTED = False
+_DAILY_GEMINI_COUNT = [0, ""]  # [count, YYYY-MM-DD]
+_DAILY_GEMINI_LIMIT = int(os.environ.get("YTCLIP_GEMINI_DAILY_LIMIT", "200"))
 _RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 _RATE_LIMITS: dict[str, tuple[int, int]] = {
     "/api/gemini_suggestions": (8, 60),
@@ -73,6 +77,17 @@ def create_app():
                         content={"ok": False, "error": "Terlalu banyak permintaan. Coba lagi sebentar."},
                     )
                 bucket.append(now)
+                if path == "/api/gemini_suggestions":
+                    today = time.strftime("%Y-%m-%d")
+                    if _DAILY_GEMINI_COUNT[1] != today:
+                        _DAILY_GEMINI_COUNT[0] = 0
+                        _DAILY_GEMINI_COUNT[1] = today
+                    if _DAILY_GEMINI_COUNT[0] >= _DAILY_GEMINI_LIMIT:
+                        return JSONResponse(
+                            status_code=429,
+                            content={"ok": False, "error": "Kuota harian AI server tercapai. Coba lagi besok atau gunakan API key sendiri."},
+                        )
+                    _DAILY_GEMINI_COUNT[0] += 1
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -123,6 +138,18 @@ def create_app():
         except Exception:
             pass
         return JSONResponse(status_code=500, content={"ok": False, "error": f"Internal server error. (ref: {err_id})"})
+
+    global _CLEANUP_STARTED
+    if not _CLEANUP_STARTED:
+        _CLEANUP_STARTED = True
+        def _ttl_cleanup_loop():
+            while True:
+                time.sleep(900)
+                try:
+                    do_clean(max_age_seconds=3600)
+                except Exception:
+                    pass
+        threading.Thread(target=_ttl_cleanup_loop, daemon=True).start()
 
     app.include_router(pages_router)
     app.include_router(api_router)

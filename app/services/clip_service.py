@@ -179,18 +179,6 @@ def start_clip_job(data):
 
     start_job(job_id, payload)
 
-    cfg = load_config()
-    cfg["crop_mode"] = crop_mode
-    cfg["use_subtitle"] = use_subtitle
-    cfg["whisper_model"] = whisper_model
-    cfg["subtitle_language"] = subtitle_language
-    cfg["subtitle_position"] = subtitle_position
-    cfg["subtitle_font_name"] = subtitle_font_name
-    cfg["subtitle_font_size"] = subtitle_font_size
-    cfg["subtitle_font_color"] = subtitle_font_color
-    cfg["use_gemini_suggestions"] = use_gemini_suggestions
-    save_config(cfg)
-
     return {"ok": True, "job_id": job_id, "estimated_bytes": est_bytes}
 
 
